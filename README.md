@@ -51,7 +51,7 @@ This separation is intentional for portfolio clarity: code lifecycle and data li
 
 ## Scheduling Overview
 
-- For Windows Task Scheduler, use `run_daily.bat` to execute `collector.py` on a daily schedule.
+- For Windows Task Scheduler, use `scripts/run_daily.bat` to execute `collector.py` on a daily schedule.
 - The script can also be scheduled using any cron-compatible scheduler.
 
 ## Output Naming Convention

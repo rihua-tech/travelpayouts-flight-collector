@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-import os, csv, shutil, subprocess
+import csv
+import os
+import re
+import shutil
+import subprocess
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import requests
@@ -9,15 +13,6 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")   # <-- IMPORTANT
 
-API_TOKEN  = os.getenv("MARKER")
-GH_TOKEN   = os.getenv("GH_TOKEN")
-GH_REPO    = os.getenv("GH_REPO")  # e.g. "rihua-tech/flight-price-data"
-
-# Fail fast so you SEE the issue
-missing = [k for k,v in {"MARKER":API_TOKEN, "GH_TOKEN":GH_TOKEN, "GH_REPO":GH_REPO}.items() if not v]
-if missing:
-    raise RuntimeError(f"Missing env vars: {missing}. Check .env location and values.")
-
 RUNTIME_DIR = BASE_DIR / "runtime"
 LOCAL_OUTPUT_DIR = RUNTIME_DIR / "snapshots"
 CLONE_DIR  = RUNTIME_DIR / "temp_flight_data"
@@ -26,14 +21,63 @@ MARKET     = "us"
 DAYS_AHEAD = 150
 
 HOT_CITIES = ["NYC","LHR","DXB","TYO","SIN","CDG","LAX","HND","SYD","MIA"]
+REQUIRED_ENV_VARS = ("MARKER", "GH_TOKEN", "GH_REPO")
+# Normalize airport/city aliases to avoid invalid same-metro route pairs.
+METRO_EQUIVALENTS = {
+    "HND": "TYO",
+    "NRT": "TYO",
+    "JFK": "NYC",
+    "LGA": "NYC",
+    "EWR": "NYC",
+}
 
-def collect_flight_data(days_ahead=DAYS_AHEAD):
-    today       = date.today()
+def log(level: str, message: str):
+    ts = datetime.now().isoformat(timespec="seconds")
+    print(f"{ts} [{level}] {message}")
+
+def redact_secrets(text):
+    if not text:
+        return text
+
+    redacted = re.sub(r"(x-access-token:)[^@\s]+@", r"\1***@", text)
+    redacted = re.sub(r"([?&]token=)[^&\s]+", r"\1***", redacted)
+    return redacted
+
+def normalize_code(code):
+    return METRO_EQUIVALENTS.get(code, code)
+
+def validate_required_env():
+    values = {name: os.getenv(name) for name in REQUIRED_ENV_VARS}
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise RuntimeError(
+            f"Missing env vars: {missing}. "
+            "Set values in .env or environment variables."
+        )
+    return values
+
+def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
+    token = api_token or os.getenv("MARKER")
+    if not token:
+        raise RuntimeError("Missing MARKER token for API collection.")
+
+    today       = run_date or date.today()
     search_date = today.isoformat()
     cutoff      = today + timedelta(days=days_ahead)
+    stats = {
+        "routes_total": 0,
+        "routes_with_data": 0,
+        "rows_written": 0,
+        "empty_routes": 0,
+        "routes_skipped": 0,
+        "invalid_routes": 0,
+        "route_errors": 0,
+        "item_errors": 0,
+    }
 
     LOCAL_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     csvname = LOCAL_OUTPUT_DIR / f"flight_prices_{search_date}.csv"
+
     with open(csvname, "w", newline="", encoding="utf-8") as fp:
         w = csv.writer(fp)
         w.writerow(["origin","destination","search_date","depart_date","price"])
@@ -42,61 +86,123 @@ def collect_flight_data(days_ahead=DAYS_AHEAD):
             for dest in HOT_CITIES:
                 if origin == dest:
                     continue
+                if normalize_code(origin) == normalize_code(dest):
+                    stats["routes_skipped"] += 1
+                    log("INFO", f"{origin}->{dest}: skipped (same metro area)")
+                    continue
 
-                url = (
-                    "https://api.travelpayouts.com/aviasales/v3/get_latest_prices"
-                    f"?origin={origin}&destination={dest}"
-                    f"&currency={CURRENCY}&market={MARKET}"
-                    "&period_type=year"
-                    f"&token={API_TOKEN}"
-                )
+                stats["routes_total"] += 1
+                route = f"{origin}->{dest}"
+                endpoint = "https://api.travelpayouts.com/aviasales/v3/get_latest_prices"
+                params = {
+                    "origin": origin,
+                    "destination": dest,
+                    "currency": CURRENCY,
+                    "market": MARKET,
+                    "period_type": "year",
+                    "token": token,
+                }
 
                 try:
-                    r = requests.get(url, timeout=10).json()
-                    if r.get("success") and r.get("data"):
-                        for item in r["data"]:
-                            dep = datetime.fromisoformat(item["depart_date"]).date()
-                            if dep <= cutoff:
-                                w.writerow([origin, dest, search_date, dep.isoformat(), item["value"]])
+                    response = requests.get(endpoint, params=params, timeout=10)
+                    response.raise_for_status()
+                    payload = response.json()
+
+                    if payload.get("success") and payload.get("data"):
+                        route_rows = 0
+                        for item in payload["data"]:
+                            try:
+                                dep = datetime.fromisoformat(item["depart_date"]).date()
+                                if dep <= cutoff:
+                                    w.writerow([origin, dest, search_date, dep.isoformat(), item["value"]])
+                                    route_rows += 1
+                            except Exception as item_error:
+                                stats["item_errors"] += 1
+                                log("WARN", f"{route}: skipping malformed item ({item_error})")
+
+                        if route_rows > 0:
+                            stats["routes_with_data"] += 1
+                            stats["rows_written"] += route_rows
+                            log("INFO", f"{route}: wrote {route_rows} rows")
+                        else:
+                            stats["empty_routes"] += 1
+                            log("INFO", f"{route}: no rows within {days_ahead}-day window")
+                    else:
+                        stats["empty_routes"] += 1
+                        log("WARN", f"{route}: API returned no data")
+                except requests.HTTPError as e:
+                    status_code = e.response.status_code if e.response is not None else "unknown"
+                    if status_code == 400:
+                        stats["invalid_routes"] += 1
+                        log("WARN", f"{route}: API rejected route (HTTP 400), skipping")
+                        continue
+                    stats["route_errors"] += 1
+                    log("ERROR", f"{route}: HTTP error ({status_code})")
+                except requests.RequestException as e:
+                    stats["route_errors"] += 1
+                    log("ERROR", f"{route}: request failure ({redact_secrets(str(e))})")
                 except Exception as e:
-                    print("API error:", e)
+                    stats["route_errors"] += 1
+                    log("ERROR", f"{route}: unexpected error ({redact_secrets(str(e))})")
+
+    log(
+        "INFO",
+        (
+            f"Snapshot ready: {csvname.name} | routes={stats['routes_total']} "
+            f"with_data={stats['routes_with_data']} empty={stats['empty_routes']} "
+            f"skipped={stats['routes_skipped']} invalid={stats['invalid_routes']} "
+            f"route_errors={stats['route_errors']} item_errors={stats['item_errors']} "
+            f"rows={stats['rows_written']}"
+        ),
+    )
 
     return csvname
 
 def run(cmd):
-    # capture output so Task Scheduler logs show real errors
-    print("RUN:", " ".join(map(str, cmd)))
+    log("INFO", "RUN: " + redact_secrets(" ".join(map(str, cmd))))
     p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.stdout:
-        print(p.stdout)
-    if p.stderr:
-        print(p.stderr)
-    p.check_returncode()
+    if p.stdout and p.stdout.strip():
+        print(redact_secrets(p.stdout.strip()))
+    if p.stderr and p.stderr.strip():
+        print(redact_secrets(p.stderr.strip()))
+    if p.returncode != 0:
+        raise subprocess.CalledProcessError(p.returncode, cmd, output=p.stdout, stderr=p.stderr)
     return p
 
-def push_to_github(csvfile: Path):
-    repo_url = f"https://x-access-token:{GH_TOKEN}@github.com/{GH_REPO}.git"
+def push_to_github(csvfile: Path, gh_token, gh_repo):
+    auth_repo_url = f"https://x-access-token:{gh_token}@github.com/{gh_repo}.git"
+    plain_repo_url = f"https://github.com/{gh_repo}.git"
     CLONE_DIR.parent.mkdir(parents=True, exist_ok=True)
 
     if (CLONE_DIR / ".git").is_dir():
-        run(["git", "-C", str(CLONE_DIR), "pull"])
+        log("INFO", f"Using existing data repo clone at {CLONE_DIR}")
+        run(["git", "-C", str(CLONE_DIR), "remote", "set-url", "origin", plain_repo_url])
+        run(["git", "-C", str(CLONE_DIR), "pull", auth_repo_url])
     else:
+        log("INFO", f"Cloning data repo into {CLONE_DIR}")
         shutil.rmtree(CLONE_DIR, ignore_errors=True)
-        run(["git", "clone", repo_url, str(CLONE_DIR)])
+        run(["git", "clone", auth_repo_url, str(CLONE_DIR)])
+        run(["git", "-C", str(CLONE_DIR), "remote", "set-url", "origin", plain_repo_url])
 
     dst = CLONE_DIR / csvfile.name
     shutil.copy2(csvfile, dst)
 
     status = run(["git", "-C", str(CLONE_DIR), "status", "--porcelain"]).stdout.strip()
     if not status:
-        print("nothing to commit")
+        log("INFO", f"No data changes to commit for {csvfile.name}")
         return
 
     run(["git", "-C", str(CLONE_DIR), "add", csvfile.name])
     run(["git", "-C", str(CLONE_DIR), "commit", "-m", f"add {csvfile.name}"])  # no emoji
-    run(["git", "-C", str(CLONE_DIR), "push"])
-    print("pushed OK")
+    run(["git", "-C", str(CLONE_DIR), "push", auth_repo_url])
+    log("INFO", f"Pushed snapshot: {csvfile.name}")
 
 if __name__ == "__main__":
-    csvfile = collect_flight_data()
-    push_to_github(csvfile)
+    try:
+        env = validate_required_env()
+        csvfile = collect_flight_data(api_token=env["MARKER"])
+        push_to_github(csvfile, gh_token=env["GH_TOKEN"], gh_repo=env["GH_REPO"])
+        log("INFO", "Collection job finished successfully")
+    except Exception as error:
+        log("ERROR", f"Collection job failed: {error}")
+        raise
