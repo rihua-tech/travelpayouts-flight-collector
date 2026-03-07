@@ -1,55 +1,48 @@
 #!/usr/bin/env python3
 import os, csv, shutil, subprocess
 from datetime import date, datetime, timedelta
+from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
+# Always anchor paths to this script's folder
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")   # <-- IMPORTANT
 
-
-load_dotenv()
-API_KEY = os.getenv("API_KEY")
-
-
-# ── CONFIGURE ───────────────────────────────────────────────────────────────────
-load_dotenv()
 API_TOKEN  = os.getenv("MARKER")
 GH_TOKEN   = os.getenv("GH_TOKEN")
-GH_REPO    = os.getenv("GH_REPO")      # e.g. "youruser/flight-price-data"
-CLONE_DIR  = "temp_flight_data"
+GH_REPO    = os.getenv("GH_REPO")  # e.g. "rihua-tech/flight-price-data"
+
+# Fail fast so you SEE the issue
+missing = [k for k,v in {"MARKER":API_TOKEN, "GH_TOKEN":GH_TOKEN, "GH_REPO":GH_REPO}.items() if not v]
+if missing:
+    raise RuntimeError(f"Missing env vars: {missing}. Check .env location and values.")
+
+RUNTIME_DIR = BASE_DIR / "runtime"
+LOCAL_OUTPUT_DIR = RUNTIME_DIR / "snapshots"
+CLONE_DIR  = RUNTIME_DIR / "temp_flight_data"
 CURRENCY   = "usd"
 MARKET     = "us"
-DAYS_AHEAD = 100
+DAYS_AHEAD = 150
 
-HOT_CITIES = [
-    "NYC","LHR","DXB","TYO","SIN",
-    "CDG","LAX","HND","SYD","MIA",
-]
+HOT_CITIES = ["NYC","LHR","DXB","TYO","SIN","CDG","LAX","HND","SYD","MIA"]
 
-
-# ── STEP 1: COLLECT ──────────────────────────────────────────────────────────────
 def collect_flight_data(days_ahead=DAYS_AHEAD):
     today       = date.today()
     search_date = today.isoformat()
     cutoff      = today + timedelta(days=days_ahead)
-    csvname     = f"flight_prices_{search_date}.csv"
 
+    LOCAL_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    csvname = LOCAL_OUTPUT_DIR / f"flight_prices_{search_date}.csv"
     with open(csvname, "w", newline="", encoding="utf-8") as fp:
         w = csv.writer(fp)
-        # include search_date in header
-        w.writerow([
-            "origin",
-            "destination",
-            "search_date",
-            "depart_date",
-            "price"
-        ])
+        w.writerow(["origin","destination","search_date","depart_date","price"])
 
         for origin in HOT_CITIES:
             for dest in HOT_CITIES:
                 if origin == dest:
                     continue
 
-                print(f"📡 {origin}→{dest}")
                 url = (
                     "https://api.travelpayouts.com/aviasales/v3/get_latest_prices"
                     f"?origin={origin}&destination={dest}"
@@ -64,57 +57,46 @@ def collect_flight_data(days_ahead=DAYS_AHEAD):
                         for item in r["data"]:
                             dep = datetime.fromisoformat(item["depart_date"]).date()
                             if dep <= cutoff:
-                                # prepend search_date on each row
-                                w.writerow([
-                                    origin,
-                                    dest,
-                                    search_date,
-                                    dep.isoformat(),
-                                    item["value"]
-                                ])
-                    else:
-                        print("  ⚠️ no data")
+                                w.writerow([origin, dest, search_date, dep.isoformat(), item["value"]])
                 except Exception as e:
-                    print("  ❌", e)
+                    print("API error:", e)
 
     return csvname
 
+def run(cmd):
+    # capture output so Task Scheduler logs show real errors
+    print("RUN:", " ".join(map(str, cmd)))
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.stdout:
+        print(p.stdout)
+    if p.stderr:
+        print(p.stderr)
+    p.check_returncode()
+    return p
 
-# ── STEP 2: PUSH ─────────────────────────────────────────────────────────────────
-def push_to_github(csvfile):
+def push_to_github(csvfile: Path):
     repo_url = f"https://x-access-token:{GH_TOKEN}@github.com/{GH_REPO}.git"
+    CLONE_DIR.parent.mkdir(parents=True, exist_ok=True)
 
-    # clone or pull
-    if os.path.isdir(os.path.join(CLONE_DIR, ".git")):
-        subprocess.run(["git", "-C", CLONE_DIR, "pull"], check=True)
+    if (CLONE_DIR / ".git").is_dir():
+        run(["git", "-C", str(CLONE_DIR), "pull"])
     else:
         shutil.rmtree(CLONE_DIR, ignore_errors=True)
-        subprocess.run(["git", "clone", repo_url, CLONE_DIR], check=True)
+        run(["git", "clone", repo_url, str(CLONE_DIR)])
 
-    # copy in the CSV
-    dst = os.path.join(CLONE_DIR, csvfile)
+    dst = CLONE_DIR / csvfile.name
     shutil.copy2(csvfile, dst)
 
-    # commit only if there are changes
-    status = subprocess.run(
-        ["git", "-C", CLONE_DIR, "status", "--porcelain"],
-        stdout=subprocess.PIPE, text=True, check=True
-    ).stdout.strip()
-
+    status = run(["git", "-C", str(CLONE_DIR), "status", "--porcelain"]).stdout.strip()
     if not status:
-        print("ℹ️  nothing to commit")
+        print("nothing to commit")
         return
 
-    subprocess.run(["git", "-C", CLONE_DIR, "add", csvfile], check=True)
-    subprocess.run(
-        ["git", "-C", CLONE_DIR, "commit", "-m", f"📆 add {csvfile}"],
-        check=True
-    )
-    subprocess.run(["git", "-C", CLONE_DIR, "push"], check=True)
-    print("✅ pushed")
+    run(["git", "-C", str(CLONE_DIR), "add", csvfile.name])
+    run(["git", "-C", str(CLONE_DIR), "commit", "-m", f"add {csvfile.name}"])  # no emoji
+    run(["git", "-C", str(CLONE_DIR), "push"])
+    print("pushed OK")
 
-
-# ── MAIN ─────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     csvfile = collect_flight_data()
     push_to_github(csvfile)

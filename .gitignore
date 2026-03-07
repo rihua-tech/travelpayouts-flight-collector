@@ -1,14 +1,27 @@
-# Ignore environment file with API tokens
+# Environment files
 .env
+.env.*
+!.env.example
 
-# Ignore all CSV data snapshots
-flight_prices_*.csv
-
-# Ignore Python cache files
+# Python cache and virtualenv
 __pycache__/
 *.py[cod]
-
-# Ignore virtual environments (if any)
+.venv/
 venv/
-.env/
+env/
+
+# Runtime artifacts
+*.log
+logs/
+runtime/
+temp_flight_data/
+task.log
+log.txt
+
+# Local generated CSV snapshots in collector repo
+flight_prices_*.csv
+
+# OS files
+.DS_Store
+Thumbs.db
 
