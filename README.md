@@ -1,67 +1,59 @@
 # travelpayouts-flight-collector
 
-Portfolio support project for real API ingestion.
+Python-based daily API ingestion job that collects live flight prices from Travelpayouts (Aviasales) and publishes dated CSV snapshots to a separate data repository.
 
-This repository runs a daily Python collector that pulls flight price data from the Travelpayouts (Aviasales) API and publishes dated CSV snapshots to a separate data repository.
+## Purpose
 
-## Project Purpose
+- Ingest flight price data from a real external API.
+- Produce immutable daily CSV snapshots.
+- Keep ingestion code and historical data storage in separate repositories.
 
-- Ingest live flight pricing data from a public travel API.
-- Produce immutable, date-stamped CSV snapshots.
-- Keep ingestion code separate from historical data storage.
+## Data Source
 
-## What Data Is Collected
-
-For each configured origin/destination city pair, the collector requests latest prices and writes rows with:
-
-- `origin`
-- `destination`
-- `search_date`
-- `depart_date`
-- `price`
-
-API endpoint used:
-
-- `https://api.travelpayouts.com/aviasales/v3/get_latest_prices`
+- API: `https://api.travelpayouts.com/aviasales/v3/get_latest_prices`
+- Scope: configured origin/destination city pairs in `collector.py`
+- Output cadence: one snapshot per run (typically daily)
 
 ## Repository Boundary
 
-- `travelpayouts-flight-collector` (this repo):
-  - ingestion code
-  - runtime job execution
-  - local temporary runtime artifacts (ignored)
-- `flight-price-data` (separate repo):
-  - committed daily CSV snapshots only
+- `travelpayouts-flight-collector` (this repo): ingestion code, tests, CI, scheduling script
+- [`flight-price-data`](https://github.com/rihua-tech/flight-price-data) (companion repo): historical CSV snapshots only
 
-This separation is intentional for portfolio clarity: code lifecycle and data lifecycle are managed independently.
+This boundary keeps the collector repository clean and portfolio-focused.
 
-## Local Run
+## Runtime Flow
+
+- See [docs/architecture.md](docs/architecture.md) for the pipeline flow.
+- See [docs/output-schema.md](docs/output-schema.md) for output fields and naming.
+
+## Local Setup
 
 1. Install dependencies:
    - `pip install -r requirements.txt`
-2. Create `.env` from `.env.example` and set real values.
-3. Run collector:
-   - `python collector.py`
+2. Create `.env` from `.env.example`.
+3. Set required environment variables:
+   - `MARKER`
+   - `GH_TOKEN`
+   - `GH_REPO`
 
-## Required Environment Variables
+## Run
 
-- `MARKER`: Travelpayouts API token
-- `GH_TOKEN`: GitHub token with push access to target data repo
-- `GH_REPO`: target data repo in `owner/repo` format (example: `rihua-tech/flight-price-data`)
-
-## Scheduling Overview
-
-- For Windows Task Scheduler, use `scripts/run_daily.bat` to execute `collector.py` on a daily schedule.
-- The script can also be scheduled using any cron-compatible scheduler.
+- Manual run: `python collector.py`
+- Scheduled run (Windows): `scripts/run_daily.bat`
 
 ## Output Naming Convention
 
-- Snapshot filename: `flight_prices_YYYY-MM-DD.csv`
-- Local runtime path (ignored): `runtime/snapshots/`
-- Data repo publish target: `flight-price-data` repository
+- Snapshot file pattern: `flight_prices_YYYY-MM-DD.csv`
+- Published snapshot history repo: [`flight-price-data`](https://github.com/rihua-tech/flight-price-data)
 
-## Limitations and Notes
+## Quality Checks
 
-- Depends on Travelpayouts API availability and response quality.
-- API/network failures can reduce rows for a run.
-- Current implementation is intentionally lightweight and focused on ingestion + snapshot publishing.
+- Lint: `ruff check collector.py tests`
+- Tests: `pytest -q`
+- CI: GitHub Actions workflow in `.github/workflows/ci.yml`
+
+## Limitations
+
+- API availability and returned data quality depend on Travelpayouts.
+- Some routes may return no data or be rejected by API validation.
+- This project is intentionally lightweight: ingestion + snapshot publishing.
