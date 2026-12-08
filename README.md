@@ -1,6 +1,6 @@
 # travelpayouts-flight-collector
 
-Python-based daily API ingestion job that collects live flight prices from Travelpayouts (Aviasales) and publishes dated CSV snapshots to a separate data repository.
+Python-based daily API ingestion job that collects live flight prices from Travelpayouts (Aviasales), saves dated CSV snapshots locally, and can optionally publish them to a separate data repository.
 
 ## Purpose
 
@@ -31,10 +31,10 @@ This boundary keeps the collector repository clean and portfolio-focused.
 1. Install dependencies:
    - `pip install -r requirements.txt`
 2. Create `.env` from `.env.example`.
-3. Set required environment variables:
-   - `MARKER`
-   - `GH_TOKEN`
-   - `GH_REPO`
+3. Set environment variables:
+   - `MARKER` (required)
+   - `PUSH_TO_GITHUB` (optional, default `false`; when `false`, snapshots stay local and no git commands run)
+   - `GH_TOKEN`, `GH_REPO` (required only when `PUSH_TO_GITHUB=true`)
 
 ## Run
 
