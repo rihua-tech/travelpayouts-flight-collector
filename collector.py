@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
+import base64
 import csv
 import os
 import re
 import shutil
 import subprocess
+import sys
+import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
 import requests
 from dotenv import load_dotenv
 
@@ -21,7 +25,11 @@ MARKET     = "us"
 DAYS_AHEAD = 150
 
 HOT_CITIES = ["NYC","LHR","DXB","TYO","SIN","CDG","LAX","HND","SYD","MIA"]
-REQUIRED_ENV_VARS = ("MARKER", "GH_TOKEN", "GH_REPO")
+REQUIRED_ENV_VARS = ("MARKER",)
+# Only required when PUSH_TO_GITHUB is enabled.
+PUSH_REQUIRED_ENV_VARS = ("GH_TOKEN", "GH_REPO")
+TRUTHY_VALUES = {"1", "true", "yes", "on"}
+SECRET_ENV_VARS = ("MARKER", "GH_TOKEN")
 # Normalize airport/city aliases to avoid invalid same-metro route pairs.
 METRO_EQUIVALENTS = {
     "HND": "TYO",
@@ -39,15 +47,31 @@ def redact_secrets(text):
     if not text:
         return text
 
-    redacted = re.sub(r"(x-access-token:)[^@\s]+@", r"\1***@", text)
+    redacted = str(text)
+    # Mask any configured secret value wherever it appears (incl. its basic-auth form).
+    for name in SECRET_ENV_VARS:
+        value = os.getenv(name)
+        if value and len(value) >= 6:
+            redacted = redacted.replace(value, "***")
+            redacted = redacted.replace(_basic_auth_value(value), "***")
+    redacted = re.sub(r"(x-access-token:)[^@\s]+@", r"\1***@", redacted)
     redacted = re.sub(r"([?&]token=)[^&\s]+", r"\1***", redacted)
+    redacted = re.sub(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})", "***", redacted)
+    redacted = re.sub(r"(?i)(authorization:\s*(?:basic|bearer)\s+)\S+", r"\1***", redacted)
     return redacted
 
 def normalize_code(code):
     return METRO_EQUIVALENTS.get(code, code)
 
-def validate_required_env():
-    values = {name: os.getenv(name) for name in REQUIRED_ENV_VARS}
+def push_enabled():
+    """GitHub publishing is opt-in: PUSH_TO_GITHUB=true (default false)."""
+    return (os.getenv("PUSH_TO_GITHUB") or "").strip().lower() in TRUTHY_VALUES
+
+def validate_required_env(push=None):
+    if push is None:
+        push = push_enabled()
+    names = REQUIRED_ENV_VARS + (PUSH_REQUIRED_ENV_VARS if push else ())
+    values = {name: os.getenv(name) for name in names}
     missing = [name for name, value in values.items() if not value]
     if missing:
         raise RuntimeError(
@@ -116,7 +140,7 @@ def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
                                 if dep <= cutoff:
                                     w.writerow([origin, dest, search_date, dep.isoformat(), item["value"]])
                                     route_rows += 1
-                            except Exception as item_error:
+                            except Exception as item_error:  # noqa: BLE001 - skip bad item, keep run going
                                 stats["item_errors"] += 1
                                 log("WARN", f"{route}: skipping malformed item ({item_error})")
 
@@ -141,7 +165,7 @@ def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
                 except requests.RequestException as e:
                     stats["route_errors"] += 1
                     log("ERROR", f"{route}: request failure ({redact_secrets(str(e))})")
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - one bad route must not abort the run
                     stats["route_errors"] += 1
                     log("ERROR", f"{route}: unexpected error ({redact_secrets(str(e))})")
 
@@ -158,31 +182,50 @@ def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
 
     return csvname
 
-def run(cmd):
+def run(cmd, env=None):
     log("INFO", "RUN: " + redact_secrets(" ".join(map(str, cmd))))
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
     if p.stdout and p.stdout.strip():
         print(redact_secrets(p.stdout.strip()))
     if p.stderr and p.stderr.strip():
         print(redact_secrets(p.stderr.strip()))
     if p.returncode != 0:
-        raise subprocess.CalledProcessError(p.returncode, cmd, output=p.stdout, stderr=p.stderr)
+        # Keep the command but not the raw output in the exception; output was already
+        # printed above in redacted form.
+        raise subprocess.CalledProcessError(p.returncode, cmd)
     return p
 
+def _basic_auth_value(gh_token):
+    return base64.b64encode(f"x-access-token:{gh_token}".encode()).decode()
+
+def git_auth_env(gh_token):
+    """Environment that authenticates git to github.com without putting the token
+    in a URL, on the command line, or in .git/config.
+
+    Uses git's GIT_CONFIG_COUNT/KEY/VALUE mechanism to set a per-process
+    http.extraheader; it exists only for the lifetime of the git subprocess.
+    """
+    env = os.environ.copy()
+    index = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    env[f"GIT_CONFIG_KEY_{index}"] = "http.https://github.com/.extraheader"
+    env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {_basic_auth_value(gh_token)}"
+    env["GIT_CONFIG_COUNT"] = str(index + 1)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
 def push_to_github(csvfile: Path, gh_token, gh_repo):
-    auth_repo_url = f"https://x-access-token:{gh_token}@github.com/{gh_repo}.git"
-    plain_repo_url = f"https://github.com/{gh_repo}.git"
+    repo_url = f"https://github.com/{gh_repo}.git"
+    auth_env = git_auth_env(gh_token)
     CLONE_DIR.parent.mkdir(parents=True, exist_ok=True)
 
     if (CLONE_DIR / ".git").is_dir():
         log("INFO", f"Using existing data repo clone at {CLONE_DIR}")
-        run(["git", "-C", str(CLONE_DIR), "remote", "set-url", "origin", plain_repo_url])
-        run(["git", "-C", str(CLONE_DIR), "pull", auth_repo_url])
+        run(["git", "-C", str(CLONE_DIR), "remote", "set-url", "origin", repo_url])
+        run(["git", "-C", str(CLONE_DIR), "pull", "origin"], env=auth_env)
     else:
         log("INFO", f"Cloning data repo into {CLONE_DIR}")
         shutil.rmtree(CLONE_DIR, ignore_errors=True)
-        run(["git", "clone", auth_repo_url, str(CLONE_DIR)])
-        run(["git", "-C", str(CLONE_DIR), "remote", "set-url", "origin", plain_repo_url])
+        run(["git", "clone", repo_url, str(CLONE_DIR)], env=auth_env)
 
     dst = CLONE_DIR / csvfile.name
     shutil.copy2(csvfile, dst)
@@ -194,15 +237,25 @@ def push_to_github(csvfile: Path, gh_token, gh_repo):
 
     run(["git", "-C", str(CLONE_DIR), "add", csvfile.name])
     run(["git", "-C", str(CLONE_DIR), "commit", "-m", f"add {csvfile.name}"])  # no emoji
-    run(["git", "-C", str(CLONE_DIR), "push", auth_repo_url])
+    run(["git", "-C", str(CLONE_DIR), "push", "origin", "HEAD"], env=auth_env)
     log("INFO", f"Pushed snapshot: {csvfile.name}")
 
-if __name__ == "__main__":
+def main():
     try:
-        env = validate_required_env()
+        push = push_enabled()
+        env = validate_required_env(push=push)
         csvfile = collect_flight_data(api_token=env["MARKER"])
-        push_to_github(csvfile, gh_token=env["GH_TOKEN"], gh_repo=env["GH_REPO"])
+        if push:
+            push_to_github(csvfile, gh_token=env["GH_TOKEN"], gh_repo=env["GH_REPO"])
+        else:
+            log("INFO", "GitHub push disabled; snapshot saved locally")
         log("INFO", "Collection job finished successfully")
-    except Exception as error:
-        log("ERROR", f"Collection job failed: {error}")
-        raise
+    except Exception as error:  # noqa: BLE001 - top-level handler logs redacted error, exits 1
+        log("ERROR", f"Collection job failed: {redact_secrets(str(error))}")
+        # Print a redacted traceback instead of re-raising: an uncaught exception
+        # would write the raw (unredacted) message to stderr/task.log.
+        print(redact_secrets(traceback.format_exc()), file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
