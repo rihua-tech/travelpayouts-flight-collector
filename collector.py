@@ -9,6 +9,7 @@ import sys
 import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
 import requests
 from dotenv import load_dotenv
 
@@ -139,7 +140,7 @@ def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
                                 if dep <= cutoff:
                                     w.writerow([origin, dest, search_date, dep.isoformat(), item["value"]])
                                     route_rows += 1
-                            except Exception as item_error:
+                            except Exception as item_error:  # noqa: BLE001 - skip bad item, keep run going
                                 stats["item_errors"] += 1
                                 log("WARN", f"{route}: skipping malformed item ({item_error})")
 
@@ -164,7 +165,7 @@ def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
                 except requests.RequestException as e:
                     stats["route_errors"] += 1
                     log("ERROR", f"{route}: request failure ({redact_secrets(str(e))})")
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - one bad route must not abort the run
                     stats["route_errors"] += 1
                     log("ERROR", f"{route}: unexpected error ({redact_secrets(str(e))})")
 
@@ -183,7 +184,7 @@ def collect_flight_data(api_token=None, days_ahead=DAYS_AHEAD, run_date=None):
 
 def run(cmd, env=None):
     log("INFO", "RUN: " + redact_secrets(" ".join(map(str, cmd))))
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    p = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
     if p.stdout and p.stdout.strip():
         print(redact_secrets(p.stdout.strip()))
     if p.stderr and p.stderr.strip():
@@ -249,7 +250,7 @@ def main():
         else:
             log("INFO", "GitHub push disabled; snapshot saved locally")
         log("INFO", "Collection job finished successfully")
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - top-level handler logs redacted error, exits 1
         log("ERROR", f"Collection job failed: {redact_secrets(str(error))}")
         # Print a redacted traceback instead of re-raising: an uncaught exception
         # would write the raw (unredacted) message to stderr/task.log.
